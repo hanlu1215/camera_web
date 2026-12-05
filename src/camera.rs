@@ -11,7 +11,7 @@ use image::{imageops, ExtendedColorType, ImageEncoder, Rgb, RgbImage};
 use tracing::{info, warn};
 
 use crate::config::RuntimeConfig;
-use crate::state::{AppState, Frame};
+use crate::state::{AppState, Frame, MotionMask};
 
 #[derive(Clone, Copy, Debug)]
 pub struct MotionBox {
@@ -270,6 +270,12 @@ fn detect_motion(state: &AppState, rgb: &RgbImage, prev: &mut Option<Vec<u8>>) -
     dilate(&mut binary, dw as usize, dh as usize);
     dilate(&mut binary, dw as usize, dh as usize);
 
+    // Exclude configured polygons before looking for motion components.
+    let masks = state.settings_snapshot().motion_masks;
+    if !masks.is_empty() {
+        apply_masks(&mut binary, dw, dh, &masks);
+    }
+
     let min_area = state.config.motion_min_area.max(1) as usize;
     let mut visited = vec![false; binary.len()];
     let mut result = Vec::new();
@@ -331,6 +337,70 @@ fn detect_motion(state: &AppState, rgb: &RgbImage, prev: &mut Option<Vec<u8>>) -
     }
 
     result
+}
+
+/// Zero the detection mask inside each configured polygon. Coordinates are
+/// normalized, so the same masks work regardless of camera resolution.
+fn apply_masks(binary: &mut [u8], width: u32, height: u32, masks: &[MotionMask]) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let w = width as f64;
+    let h = height as f64;
+
+    for mask in masks {
+        if mask.points.len() < 3 {
+            continue;
+        }
+        let mut min_x = 1.0f64;
+        let mut max_x = 0.0f64;
+        let mut min_y = 1.0f64;
+        let mut max_y = 0.0f64;
+        for point in &mask.points {
+            if !point.x.is_finite() || !point.y.is_finite() {
+                continue;
+            }
+            min_x = min_x.min(point.x);
+            max_x = max_x.max(point.x);
+            min_y = min_y.min(point.y);
+            max_y = max_y.max(point.y);
+        }
+        if min_x > max_x || min_y > max_y {
+            continue;
+        }
+
+        let x0 = (min_x * w).floor().clamp(0.0, w) as usize;
+        let x1 = (max_x * w).ceil().clamp(0.0, w) as usize;
+        let y0 = (min_y * h).floor().clamp(0.0, h) as usize;
+        let y1 = (max_y * h).ceil().clamp(0.0, h) as usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if point_in_polygon(x as f64 + 0.5, y as f64 + 0.5, mask, w, h) {
+                    binary[y * width as usize + x] = 0;
+                }
+            }
+        }
+    }
+}
+
+fn point_in_polygon(px: f64, py: f64, mask: &MotionMask, width: f64, height: f64) -> bool {
+    let points = &mask.points;
+    if points.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = points.len() - 1;
+    for i in 0..points.len() {
+        let xi = points[i].x * width;
+        let yi = points[i].y * height;
+        let xj = points[j].x * width;
+        let yj = points[j].y * height;
+        if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
 }
 
 fn dilate(binary: &mut [u8], width: usize, height: usize) {

@@ -40,6 +40,10 @@
   }
   #videoWrap.alert { border-color: var(--danger); box-shadow: 0 0 22px rgba(248, 81, 73, .7); }
   #video { display: block; width: 100%; height: auto; }
+  #maskCanvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  #videoWrap.mask-editing #maskCanvas { pointer-events: auto; cursor: crosshair; touch-action: none; }
+  .maskBar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+  .maskActions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
   .pills { display: flex; gap: 8px; flex-wrap: wrap; }
   .pill {
@@ -125,10 +129,25 @@
 
 <main>
   <section class="card live">
-    <div id="videoWrap"><img id="video" src="/video_feed" alt="实时画面"></div>
+    <div id="videoWrap">
+      <img id="video" src="/video_feed" alt="实时画面">
+      <canvas id="maskCanvas"></canvas>
+    </div>
     <div class="row">
       <span id="motionText" class="muted">Motion Status: Normal</span>
       <button id="enableSound">Enable Sound</button>
+    </div>
+    <div class="maskBar">
+      <button id="editMasks">编辑屏蔽区</button>
+      <span id="maskCount" class="muted">屏蔽区: 0</span>
+      <span id="maskHint" class="muted"></span>
+      <span id="maskActions" class="maskActions" style="display:none">
+        <button id="newMask" class="primary">新建屏蔽区</button>
+        <button id="finishMask">完成多边形</button>
+        <button id="deleteMask" class="danger">删除选中</button>
+        <button id="saveMasks" class="primary">保存</button>
+        <button id="cancelMasks">退出编辑</button>
+      </span>
     </div>
   </section>
 
@@ -275,6 +294,274 @@
       osc.onended = () => { try { osc.disconnect(); gain.disconnect(); } catch (e) {} };
     } catch (e) {}
   }
+
+  // ── motion masks ──────────────────────────────────────────────────────────
+  const maskCanvas = $('maskCanvas');
+  const maskCtx = maskCanvas.getContext('2d');
+  let masks = [];
+  let masksEditing = false;
+  let maskDraft = null;
+  let selectedMask = -1;
+  let draggingVertex = null;
+
+  function clamp01(value) {
+    return Math.max(0, Math.min(1, value));
+  }
+
+  async function loadMasks() {
+    try {
+      const data = await api('/api/masks');
+      masks = Array.isArray(data.masks) ? data.masks : [];
+    } catch (e) {
+      masks = [];
+    }
+    maskDraft = null;
+    selectedMask = -1;
+    updateMaskUi();
+    drawMasks();
+  }
+
+  function updateMaskUi() {
+    $('editMasks').style.display = masksEditing ? 'none' : 'inline-block';
+    $('maskActions').style.display = masksEditing ? 'inline-flex' : 'none';
+    $('maskCount').textContent = `屏蔽区: ${masks.length}`;
+    $('newMask').disabled = !!maskDraft;
+    $('finishMask').disabled = !maskDraft || maskDraft.length < 3;
+    $('deleteMask').disabled = selectedMask < 0 || !!maskDraft;
+    $('saveMasks').disabled = !!maskDraft;
+
+    let hint = '';
+    if (masksEditing) {
+      if (maskDraft) {
+        hint = '点击画面添加顶点，至少 3 个后点「完成多边形」';
+      } else if (selectedMask >= 0) {
+        hint = '拖动白色顶点调整；点「新建屏蔽区」继续添加';
+      } else {
+        hint = '点「新建屏蔽区」开始，或点击已有屏蔽区选中';
+      }
+    } else if (masks.length) {
+      hint = '蓝色区域不参与运动检测，不会遮挡画面';
+    }
+    $('maskHint').textContent = hint;
+    $('videoWrap').classList.toggle('mask-editing', masksEditing);
+  }
+
+  function drawMasks() {
+    if (!maskCtx) return;
+    const rect = maskCanvas.getBoundingClientRect();
+    const width = rect.width;
+    const height = rect.height;
+    if (width <= 0 || height <= 0) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const pixelWidth = Math.max(1, Math.round(width * dpr));
+    const pixelHeight = Math.max(1, Math.round(height * dpr));
+    if (maskCanvas.width !== pixelWidth || maskCanvas.height !== pixelHeight) {
+      maskCanvas.width = pixelWidth;
+      maskCanvas.height = pixelHeight;
+    }
+    maskCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    maskCtx.clearRect(0, 0, width, height);
+
+    const drawPolygon = (points, selected, draft) => {
+      if (!points || points.length === 0) return;
+      maskCtx.beginPath();
+      points.forEach((point, index) => {
+        const x = point.x * width;
+        const y = point.y * height;
+        if (index === 0) maskCtx.moveTo(x, y);
+        else maskCtx.lineTo(x, y);
+      });
+      if (points.length >= 3) maskCtx.closePath();
+      if (points.length >= 3) {
+        maskCtx.fillStyle = draft
+          ? 'rgba(240,183,47,0.15)'
+          : (selected ? 'rgba(240,183,47,0.22)' : 'rgba(88,166,255,0.16)');
+        maskCtx.fill();
+      }
+      maskCtx.strokeStyle = (draft || selected) ? '#f0b72f' : '#58a6ff';
+      maskCtx.lineWidth = (draft || selected) ? 3 : 2;
+      maskCtx.stroke();
+
+      if (masksEditing) {
+        for (const point of points) {
+          const x = point.x * width;
+          const y = point.y * height;
+          maskCtx.beginPath();
+          maskCtx.arc(x, y, 6, 0, Math.PI * 2);
+          maskCtx.fillStyle = (draft || selected) ? '#f0b72f' : '#ffffff';
+          maskCtx.fill();
+          maskCtx.lineWidth = 2;
+          maskCtx.strokeStyle = '#0d1117';
+          maskCtx.stroke();
+        }
+      }
+    };
+
+    masks.forEach((mask, index) => {
+      drawPolygon(mask.points, index === selectedMask, false);
+    });
+    if (maskDraft) drawPolygon(maskDraft, true, true);
+  }
+
+  function eventNorm(event) {
+    const rect = maskCanvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
+    return {
+      x: clamp01((event.clientX - rect.left) / rect.width),
+      y: clamp01((event.clientY - rect.top) / rect.height),
+    };
+  }
+
+  function hitVertex(nx, ny) {
+    const rect = maskCanvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const px = nx * rect.width;
+    const py = ny * rect.height;
+    for (let maskIndex = 0; maskIndex < masks.length; maskIndex++) {
+      const points = masks[maskIndex].points || [];
+      for (let pointIndex = 0; pointIndex < points.length; pointIndex++) {
+        const dx = points[pointIndex].x * rect.width - px;
+        const dy = points[pointIndex].y * rect.height - py;
+        if (dx * dx + dy * dy <= 14 * 14) {
+          return { mask: maskIndex, point: pointIndex };
+        }
+      }
+    }
+    return null;
+  }
+
+  function pointInPolygon(nx, ny, points) {
+    let inside = false;
+    for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+      const xi = points[i].x;
+      const yi = points[i].y;
+      const xj = points[j].x;
+      const yj = points[j].y;
+      if (((yi > ny) !== (yj > ny)) && (nx < (xj - xi) * (ny - yi) / (yj - yi) + xi)) {
+        inside = !inside;
+      }
+    }
+    return inside;
+  }
+
+  function hitPolygon(nx, ny) {
+    for (let index = masks.length - 1; index >= 0; index--) {
+      const points = masks[index].points || [];
+      if (points.length >= 3 && pointInPolygon(nx, ny, points)) return index;
+    }
+    return -1;
+  }
+
+  maskCanvas.addEventListener('pointerdown', (event) => {
+    if (!masksEditing) return;
+    event.preventDefault();
+    const point = eventNorm(event);
+
+    if (maskDraft) {
+      maskDraft.push(point);
+      updateMaskUi();
+      drawMasks();
+      return;
+    }
+
+    const vertex = hitVertex(point.x, point.y);
+    if (vertex) {
+      draggingVertex = vertex;
+      selectedMask = vertex.mask;
+      maskCanvas.setPointerCapture(event.pointerId);
+      updateMaskUi();
+      drawMasks();
+      return;
+    }
+
+    selectedMask = hitPolygon(point.x, point.y);
+    updateMaskUi();
+    drawMasks();
+  });
+
+  maskCanvas.addEventListener('pointermove', (event) => {
+    if (!masksEditing || !draggingVertex) return;
+    event.preventDefault();
+    const mask = masks[draggingVertex.mask];
+    if (mask && mask.points[draggingVertex.point]) {
+      mask.points[draggingVertex.point] = eventNorm(event);
+      drawMasks();
+    }
+  });
+
+  function endVertexDrag(event) {
+    if (!draggingVertex) return;
+    draggingVertex = null;
+    try { maskCanvas.releasePointerCapture(event.pointerId); } catch (e) {}
+    drawMasks();
+  }
+  maskCanvas.addEventListener('pointerup', endVertexDrag);
+  maskCanvas.addEventListener('pointercancel', endVertexDrag);
+
+  $('editMasks').addEventListener('click', () => {
+    masksEditing = true;
+    maskDraft = null;
+    selectedMask = -1;
+    updateMaskUi();
+    drawMasks();
+  });
+
+  $('newMask').addEventListener('click', () => {
+    maskDraft = [];
+    selectedMask = -1;
+    updateMaskUi();
+    drawMasks();
+  });
+
+  $('finishMask').addEventListener('click', () => {
+    if (!maskDraft || maskDraft.length < 3) {
+      toast('至少需要 3 个顶点', true);
+      return;
+    }
+    masks.push({ points: maskDraft });
+    selectedMask = masks.length - 1;
+    maskDraft = null;
+    updateMaskUi();
+    drawMasks();
+  });
+
+  $('deleteMask').addEventListener('click', () => {
+    if (selectedMask < 0) return;
+    masks.splice(selectedMask, 1);
+    selectedMask = -1;
+    updateMaskUi();
+    drawMasks();
+  });
+
+  $('saveMasks').addEventListener('click', async () => {
+    if (maskDraft) {
+      toast('请先完成当前多边形', true);
+      return;
+    }
+    try {
+      const data = await postJson('/api/masks', { masks });
+      masks = Array.isArray(data.masks) ? data.masks : masks;
+      selectedMask = -1;
+      updateMaskUi();
+      drawMasks();
+      toast('屏蔽区已保存');
+    } catch (e) { toast(e.message, true); }
+  });
+
+  $('cancelMasks').addEventListener('click', async () => {
+    masksEditing = false;
+    maskDraft = null;
+    selectedMask = -1;
+    await loadMasks();
+  });
+
+  window.addEventListener('resize', drawMasks);
+  if (window.ResizeObserver) {
+    new ResizeObserver(() => drawMasks()).observe($('videoWrap'));
+  }
+  video.addEventListener('load', drawMasks);
+  loadMasks();
 
   // ── live status ───────────────────────────────────────────────────────────
   let lastBeep = 0;

@@ -29,6 +29,40 @@ pub struct RecorderState {
     pub last_seq: Option<u64>,
 }
 
+const MAX_MOTION_MASKS: usize = 32;
+const MAX_MASK_POINTS: usize = 128;
+
+/// A polygon vertex in normalized frame coordinates (0..=1).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MaskPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// A polygon whose interior is excluded from motion detection.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MotionMask {
+    pub points: Vec<MaskPoint>,
+}
+
+fn normalize_mask(mask: MotionMask) -> Option<MotionMask> {
+    let points: Vec<MaskPoint> = mask
+        .points
+        .into_iter()
+        .take(MAX_MASK_POINTS)
+        .filter(|point| point.x.is_finite() && point.y.is_finite())
+        .map(|point| MaskPoint {
+            x: point.x.clamp(0.0, 1.0),
+            y: point.y.clamp(0.0, 1.0),
+        })
+        .collect();
+    if points.len() >= 3 {
+        Some(MotionMask { points })
+    } else {
+        None
+    }
+}
+
 fn default_auto_enabled() -> bool {
     false
 }
@@ -54,6 +88,9 @@ pub struct Settings {
     /// Snapshot recording interval in seconds
     #[serde(default = "default_interval")]
     pub recording_interval: f64,
+    /// Polygons excluded from motion detection (normalized coordinates).
+    #[serde(default)]
+    pub motion_masks: Vec<MotionMask>,
 }
 
 impl Default for Settings {
@@ -63,6 +100,7 @@ impl Default for Settings {
             auto_convert_time: default_auto_time(),
             convert_fps: default_convert_fps(),
             recording_interval: default_interval(),
+            motion_masks: Vec::new(),
         }
     }
 }
@@ -94,6 +132,11 @@ impl Settings {
         if parse_hhmm(&self.auto_convert_time).is_none() {
             self.auto_convert_time = default_auto_time();
         }
+        self.motion_masks = std::mem::take(&mut self.motion_masks)
+            .into_iter()
+            .take(MAX_MOTION_MASKS)
+            .filter_map(normalize_mask)
+            .collect();
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {

@@ -85,10 +85,22 @@ fn decorate(state: &AppState, mut folders: Vec<FolderInfo>) -> Vec<FolderInfo> {
                 folder.conversion_state = job.state.clone();
                 folder.conversion_message = job.message.clone();
             }
+
+            // Newest video first, both inside the export group and for
+            // recording-internal videos.
+            folder.videos.sort_by(|a, b| {
+                b.modified_ts
+                    .cmp(&a.modified_ts)
+                    .then_with(|| b.name.cmp(&a.name))
+            });
         }
     }
 
-    folders.sort_by_key(|folder| std::cmp::Reverse(folder.modified_ts));
+    folders.sort_by(|a, b| {
+        b.modified_ts
+            .cmp(&a.modified_ts)
+            .then_with(|| b.name.cmp(&a.name))
+    });
     folders
 }
 

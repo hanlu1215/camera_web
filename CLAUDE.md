@@ -60,7 +60,7 @@ Capture details:
 - `camera.rs` spawns `ffmpeg -f v4l2 [-framerate N -video_size WxH] -i /dev/videoN -vf scale=W:H -pix_fmt rgb24 -f rawvideo -`.
 - If the first process exits before producing a frame, it retries once without explicit size/framerate (some cameras reject them) and then keeps retrying with backoff. ffmpeg stderr is drained by a logging thread.
 - Frames are read with `read_exact` into a reusable buffer; the buffer is handed to `RgbImage::from_raw` and recovered with `into_raw` each iteration to avoid per-frame allocation.
-- Motion detection downsizes to `--motion-width`, grayscales, blurs, thresholds `abs_diff > motion_threshold`, dilates twice, then does 4-connected-component analysis; components with area ≥ `motion_min_area` become boxes scaled back to full resolution.
+- Motion detection downsizes to `--motion-width`, grayscales, blurs, thresholds `abs_diff > motion_threshold`, dilates twice, then zeroes the binary inside every polygon in `Settings.motion_masks` (normalized 0..1 coordinates, point-in-polygon over each mask's bbox), and finally does 4-connected-component analysis; components with area ≥ `motion_min_area` become boxes scaled back to full resolution.
 - The timestamp watermark is drawn with the `font8x8` bitmap font; motion boxes are red outlines. Watermark/box drawing happens in `camera.rs` only (unlike the Python version).
 
 Conversion invariants:
@@ -75,12 +75,14 @@ Auto-convert semantics (`scheduler.rs`):
 
 - Disabled by default. When enabled, it runs once per day at the local time in settings.
 - On run: rotate active interval/motion recordings (old folder closed, new folder created, recording continues), then enqueue every closed folder that still contains JPGs for conversion at `convert_fps`.
-- The setting is persisted to the JSON file given by `--settings`; `Settings::load` tolerates a missing/corrupt file and `normalize` repairs out-of-range values.
+- The setting (and the `motion_masks` polygons) is persisted to the JSON file given by the `settings` config path; `Settings::load` tolerates a missing/corrupt file and `normalize` repairs out-of-range values.
 
 Web/API notes:
 
 - `/video_feed` streams multipart JPEG frames and re-sends only when the frame sequence changes; a dropped client releases the camera through `ClientGuard`.
 - `/media` and `/media-video` are `tower-http` `ServeDir`s over `recordings_dir` and `video_dir`, so MP4 Range requests (seeking) work even when the export dir is on another disk.
+- Motion masks are read/written with `GET/POST /api/masks`, validated by `Settings::normalize` (clamped to 0..1, max 32 masks × 128 points, polygons with <3 points dropped), and persisted inside the settings JSON (`motion_masks`). The camera thread reads a settings snapshot per frame, so saved masks take effect immediately.
+- The UI overlays a `<canvas>` on the live `<img>` to draw/edit polygons: click "新建屏蔽区", click vertices, "完成多边形", drag white vertices, "保存". Coordinates are normalized to the displayed image rect; the canvas redraws on resize/load.
 - Legacy Python endpoints under `/status`, `/start_recording`, etc. are kept and share handlers with `/api/...`.
 - The UI polls `/api/status` (800 ms), `/api/recording/status` (1 s), `/api/motion_recording_status` (500 ms), and `/api/history` (12 s). Keep JS field names and JSON response keys in sync.
 

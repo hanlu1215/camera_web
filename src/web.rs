@@ -19,7 +19,7 @@ use tracing::warn;
 use crate::convert;
 use crate::recording;
 use crate::scheduler;
-use crate::state::{parse_hhmm, AppState};
+use crate::state::{parse_hhmm, AppState, MotionMask};
 
 pub fn router(state: Arc<AppState>) -> Router {
     let media = ServeDir::new(state.config.recordings_dir.clone());
@@ -51,6 +51,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/delete", post(delete_entry))
         .route("/api/conversions", get(conversions))
         .route("/api/settings", get(get_settings).post(set_settings))
+        .route("/api/masks", get(get_masks).post(set_masks))
         .route("/api/health", get(health))
         .nest_service("/media", media)
         .nest_service("/media-video", videos)
@@ -519,6 +520,38 @@ async fn set_settings(
 
     state.settings_notify.notify_one();
     get_settings(State(state)).await.into_response()
+}
+
+async fn get_masks(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let settings = state.settings_snapshot();
+    Json(json!({"masks": settings.motion_masks}))
+}
+
+#[derive(Deserialize)]
+struct MasksBody {
+    masks: Vec<MotionMask>,
+}
+
+async fn set_masks(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<MasksBody>,
+) -> Response {
+    let masks = {
+        let mut settings = state.settings.lock().unwrap();
+        settings.motion_masks = body.masks;
+        // Clamp coordinates, drop polygons with fewer than 3 points, and cap
+        // the number of masks/vertices.
+        settings.normalize();
+        if let Err(err) = settings.save(&state.settings_path) {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("保存屏蔽区失败: {err}"),
+            );
+        }
+        settings.motion_masks.clone()
+    };
+    state.settings_notify.notify_one();
+    Json(json!({"success": true, "masks": masks})).into_response()
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
