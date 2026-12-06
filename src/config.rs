@@ -1,3 +1,5 @@
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
@@ -15,6 +17,10 @@ struct FileConfig {
     video_dir: Option<PathBuf>,
     #[serde(default)]
     settings: Option<PathBuf>,
+    /// Required `?token=` value for all HTTP access. Generated and persisted
+    /// here if missing or empty.
+    #[serde(default)]
+    url_token: Option<String>,
 }
 
 #[derive(Parser, Clone, Debug)]
@@ -63,6 +69,10 @@ pub struct Config {
     /// Path of the persisted runtime settings JSON (overrides the config file)
     #[arg(long)]
     pub settings: Option<PathBuf>,
+
+    /// URL token required for all web access (overrides the config file)
+    #[arg(long)]
+    pub url_token: Option<String>,
 
     /// ffmpeg executable used for capture and conversion
     #[arg(long, default_value = "ffmpeg")]
@@ -117,6 +127,7 @@ pub struct RuntimeConfig {
     pub recordings_dir: PathBuf,
     pub video_dir: PathBuf,
     pub settings: PathBuf,
+    pub url_token: String,
     pub ffmpeg: String,
     pub ffmpeg_threads: u32,
     pub jpeg_quality: u8,
@@ -151,8 +162,16 @@ impl Config {
             .clone()
             .or(file.settings)
             .unwrap_or_else(|| PathBuf::from("./camera_web_settings.json"));
+        let url_token = self
+            .url_token
+            .clone()
+            .or(file.url_token.clone())
+            .map(|token| token.trim().to_string())
+            .filter(|token| !token.is_empty())
+            .unwrap_or_else(generate_token);
 
-        self.write_example_if_missing(&recordings_dir, &video_dir, &settings);
+        self.write_example_if_missing(&recordings_dir, &video_dir, &settings, &url_token);
+        self.persist_token_if_missing(&url_token);
 
         RuntimeConfig {
             camera: self.camera,
@@ -164,6 +183,7 @@ impl Config {
             recordings_dir,
             video_dir,
             settings,
+            url_token,
             ffmpeg: self.ffmpeg,
             ffmpeg_threads: self.ffmpeg_threads,
             jpeg_quality: self.jpeg_quality,
@@ -200,15 +220,22 @@ impl Config {
         }
     }
 
-    fn write_example_if_missing(&self, recordings: &Path, video: &Path, settings: &Path) {
+    fn write_example_if_missing(
+        &self,
+        recordings: &Path,
+        video: &Path,
+        settings: &Path,
+        url_token: &str,
+    ) {
         if self.config.exists() {
             return;
         }
         let example = serde_json::json!({
-            "_comment": "改动这里的路径后重启 camera-web 即可。相对路径相对于启动时的工作目录。video_dir 可以放在 recordings_dir 之外。",
+            "_comment": "改动这里的路径后重启 camera-web 即可。相对路径相对于启动时的工作目录。video_dir 可以放在 recordings_dir 之外。url_token 为空时会自动生成并写回本文件；访问网页需在地址后加 ?token=...",
             "recordings_dir": recordings.display().to_string(),
             "video_dir": video.display().to_string(),
             "settings": settings.display().to_string(),
+            "url_token": url_token,
         });
         let text = match serde_json::to_string_pretty(&example) {
             Ok(text) => text,
@@ -219,6 +246,68 @@ impl Config {
                 "cannot write example config {}: {err}",
                 self.config.display()
             );
+        } else {
+            restrict_config_permissions(&self.config);
         }
     }
+
+    /// If the config file already exists but has no url_token (older configs),
+    /// add the generated/CLI-provided token while preserving other fields.
+    fn persist_token_if_missing(&self, token: &str) {
+        let text = match std::fs::read_to_string(&self.config) {
+            Ok(text) => text,
+            Err(_) => return,
+        };
+        let mut value: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(_) => return,
+        };
+        if !value.is_object() {
+            return;
+        }
+        let existing = value
+            .get("url_token")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim();
+        if !existing.is_empty() {
+            return;
+        }
+        value["url_token"] = serde_json::Value::String(token.to_string());
+        match serde_json::to_string_pretty(&value) {
+            Ok(text) => {
+                if let Err(err) = std::fs::write(&self.config, text) {
+                    warn!(
+                        "cannot persist url_token to {}: {err}",
+                        self.config.display()
+                    );
+                } else {
+                    restrict_config_permissions(&self.config);
+                }
+            }
+            Err(err) => warn!("cannot serialize config: {err}"),
+        }
+    }
+}
+
+fn restrict_config_permissions(path: &Path) {
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+fn generate_token() -> String {
+    let mut bytes = [0u8; 16];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok()
+    {
+        return bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    }
+    // Extremely unlikely fallback (e.g. no /dev/urandom); still a long token.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id() as u128;
+    let mixed = nanos ^ (pid << 64);
+    format!("{mixed:032x}")
 }

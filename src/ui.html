@@ -130,7 +130,7 @@
 <main>
   <section class="card live">
     <div id="videoWrap">
-      <img id="video" src="/video_feed" alt="实时画面">
+      <img id="video" alt="实时画面">
       <canvas id="maskCanvas"></canvas>
     </div>
     <div class="row">
@@ -217,7 +217,17 @@
   const playerVideo = $('playerVideo');
   let firstSettingsLoad = true;
 
+  // The whole service is protected by ?token=...; reuse it for every request
+  // and media URL.
+  const TOKEN = new URLSearchParams(window.location.search).get('token') || '';
+
   // ── tiny helpers ──────────────────────────────────────────────────────────
+  function withToken(url) {
+    if (!TOKEN) return url;
+    const separator = url.includes('?') ? '&' : '?';
+    return url + separator + 'token=' + encodeURIComponent(TOKEN);
+  }
+
   function toast(message, isError) {
     const el = $('toast');
     el.textContent = message;
@@ -228,7 +238,7 @@
   }
 
   async function api(path, options) {
-    const response = await fetch(path, options);
+    const response = await fetch(withToken(path), options);
     let data = null;
     try { data = await response.json(); } catch (e) { data = null; }
     if (!response.ok) {
@@ -589,8 +599,9 @@
   }
 
   video.addEventListener('error', () => {
-    setTimeout(() => { video.src = '/video_feed?t=' + Date.now(); }, 2000);
+    setTimeout(() => { video.src = withToken('/video_feed?t=' + Date.now()); }, 2000);
   });
+  video.src = withToken('/video_feed');
 
   // ── recording status ──────────────────────────────────────────────────────
   async function pollRecording() {
@@ -676,11 +687,12 @@
     const line = el('div', 'videoLine');
     line.append(el('span', null, videoInfo.name));
     line.append(el('span', null, humanSize(videoInfo.size) + ' · ' + videoInfo.modified));
+    const videoUrl = withToken(videoInfo.url || mediaUrl(videoInfo.path));
     const play = el('button', 'primary', '播放');
-    play.addEventListener('click', () => openPlayer(videoInfo.url || mediaUrl(videoInfo.path), videoInfo.name));
+    play.addEventListener('click', () => openPlayer(videoUrl, videoInfo.name));
     line.append(play);
     const del = el('button', 'danger', '删除');
-    del.addEventListener('click', () => deleteEntry(videoInfo.path, false, videoInfo.name, videoInfo.url || null));
+    del.addEventListener('click', () => deleteEntry(videoInfo.path, false, videoInfo.name, videoUrl));
     line.append(del);
     return line;
   }
@@ -700,7 +712,7 @@
       if (folder.thumb) {
         const img = el('img', 'thumb');
         img.loading = 'lazy';
-        img.src = mediaUrl(folder.thumb);
+        img.src = withToken(mediaUrl(folder.thumb));
         img.alt = folder.name;
         thumb.append(img);
       } else {

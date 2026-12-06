@@ -102,6 +102,10 @@ async fn main() -> anyhow::Result<()> {
         state.config.recordings_dir.display(),
         state.config.video_dir.display()
     );
+    info!(
+        "web access requires token: http://127.0.0.1:{}?token={}",
+        state.config.port, state.config.url_token
+    );
     axum::serve(listener, app).await?;
     Ok(())
 }

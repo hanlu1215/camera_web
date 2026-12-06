@@ -22,6 +22,7 @@
 | 自动转换 | 每天指定时间（默认 03:00）自动轮换当前录像、转换所有已结束的图片文件夹 |
 | 历史录像 | 网页列出所有录像/视频，支持在线播放和拖动进度（HTTP Range） |
 | 删除 | 网页上可删除录像文件夹或单个视频（录制中/转换中的会拒绝删除） |
+| URL Token | 页面、API、MJPEG、录像/视频文件全部要求地址带 `?token=...`；token 保存于配置文件 |
 | 懒加载 | 没有观看者且没有录像任务时自动关闭摄像头，节省资源 |
 | 循环覆盖 | 图片编号 6 位循环，单文件夹最多 172800 张，超过后从头覆盖 |
 
@@ -65,7 +66,13 @@ cargo build --release
 - 设置文件：`./camera_web_settings.json`
 - 摄像头：`/dev/video0`，请求 1280x720 @ 30fps
 
-打开浏览器访问 `http://<本机IP>:5000`。
+打开浏览器访问（必须带 token，token 见配置文件或启动日志）：
+
+```
+http://<本机IP>:5000/?token=<TOKEN>
+```
+
+没有 token 或 token 错误时所有地址都会返回 `401`。
 
 ### 常用示例
 
@@ -86,10 +93,11 @@ cargo build --release
 
 ```json
 {
-  "_comment": "改动路径后重启 camera-web 即可。相对路径相对于启动时的工作目录。",
+  "_comment": "改动路径后重启 camera-web 即可。url_token 为空时会自动生成并写回本文件。",
   "recordings_dir": "/vol1/1000/TEMP/recordings",
   "video_dir": "/vol1/1000/TEMP/recordings/Video",
-  "settings": "/vol1/1000/TEMP/camera_web_settings.json"
+  "settings": "/vol1/1000/TEMP/camera_web_settings.json",
+  "url_token": "自动生成的长随机字符串"
 }
 ```
 
@@ -97,9 +105,11 @@ cargo build --release
 | --- | --- |
 | `recordings_dir` | 录制文件夹（`img-*.jpg` / `motion-*.jpg`）的根目录 |
 | `video_dir` | 转换后 MP4 的导出目录；可以放在 `recordings_dir` 之外（服务会自动在历史页列出并通过 `/media-video` 提供播放） |
-| `settings` | 运行时设置文件（自动转换/间隔） |
+| `settings` | 运行时设置文件（自动转换/间隔/屏蔽区） |
+| `url_token` | 所有 HTTP 访问都必须带 `?token=...`；为空时启动自动生成并写回本文件 |
 
-> 修改配置文件后需要重启服务。命令行 `--recordings-dir` / `--video-dir` / `--settings` 仍可作为临时覆盖，优先级高于配置文件。
+> 修改配置文件后需要重启服务。命令行 `--recordings-dir` / `--video-dir` / `--settings` / `--url-token` 仍可作为临时覆盖，优先级高于配置文件。
+> token 会出现在浏览器历史、书签和访问日志中；分享带 token 的链接等同于授予完整控制权限，请谨慎分享，并在公网场景使用 HTTPS。
 
 ### 命令行配置项
 
@@ -115,6 +125,7 @@ cargo build --release
 | `--recordings-dir <DIR>` | 配置文件 / `./recordings` | 录制文件夹根目录（覆盖配置文件） |
 | `--video-dir <DIR>` | 配置文件 / `<recordings>/Video` | 导出视频目录（覆盖配置文件） |
 | `--settings <FILE>` | 配置文件 / `./camera_web_settings.json` | 持久化设置文件（覆盖配置文件） |
+| `--url-token <TOKEN>` | 配置文件 / 自动生成 | 访问 token（覆盖配置文件，仅本次运行） |
 | `--ffmpeg <PATH>` | `ffmpeg` | ffmpeg 可执行文件路径 |
 | `--ffmpeg-threads <N>` | `2` | 转换线程数，调高会更快但可能影响实时采集 |
 | `--jpeg-quality <1-100>` | `80` | 实时/录像 JPEG 质量 |
@@ -222,6 +233,9 @@ recordings/
 
 ## HTTP 接口
 
+> **所有接口（包括 `/video_feed`、`/media/*`、`/media-video/*`）都要求在 URL 后附加 `?token=<TOKEN>`。**
+> 网页会自动把地址栏里的 token 附加到所有请求上；直接用 curl/脚本调用时需要自行带上。
+
 ### 新接口（JSON）
 
 | 方法 | 路径 | 说明 |
@@ -264,14 +278,15 @@ recordings/
 | GET | `/motion_recording_status` |
 | GET | `/set_recording_interval?interval=<秒>` |
 
-示例：
+示例（`TOKEN` 从 `camera_web_config.json` 的 `url_token` 或启动日志获取）：
 
 ```bash
-curl http://127.0.0.1:5000/api/health
-curl -X POST http://127.0.0.1:5000/api/recording/start
+TOKEN='你的token'
+curl "http://127.0.0.1:5000/api/health?token=$TOKEN"
+curl -X POST "http://127.0.0.1:5000/api/recording/start?token=$TOKEN"
 curl -X POST -H 'Content-Type: application/json' \
      -d '{"path":"20261007_143000","fps":30}' \
-     http://127.0.0.1:5000/api/convert
+     "http://127.0.0.1:5000/api/convert?token=$TOKEN"
 ```
 
 ---
@@ -293,6 +308,12 @@ mv camera_web-v0.2.0_ubuntu2204 camera_web_bin
 chmod +x camera_web_bin
 sudo apt-get install -y ffmpeg
 ./camera_web_bin
+```
+
+首次启动会生成 `camera_web_config.json` 并写入 `url_token`，访问地址为：
+
+```
+http://<目标机器IP>:5000/?token=<camera_web_config.json 中的 url_token>
 ```
 
 ### systemd 服务
@@ -359,6 +380,12 @@ journalctl -u camera-web -f          # 查看日志
 
 ## 常见问题
 
+**0. 访问返回 401 / missing or invalid token**
+
+- 地址栏必须带 token：`http://<IP>:5000/?token=<TOKEN>`。
+- token 在 `camera_web_config.json` 的 `url_token` 字段，或服务启动日志中（`journalctl -u camera-web -n 20`）。
+- 修改 token 后需要重启服务；curl/脚本调用也要在 URL 后加 `?token=...`。
+
 **1. 网页没有实时画面**
 
 - 运行 `ffmpeg -f v4l2 -i /dev/video0 -frames:v 1 /tmp/test.jpg` 检查摄像头与权限。
@@ -397,7 +424,7 @@ journalctl -u camera-web -f          # 查看日志
 
 ## 注意事项
 
-- 服务默认监听 `0.0.0.0`，**没有任何认证**，请勿直接暴露到公网；建议放在带认证的 Nginx 后面。
+- 服务默认监听 `0.0.0.0`，通过 URL token 保护；token 属于明文凭据，会出现在浏览器历史、书签、访问日志和 Referer 中，请勿直接暴露到公网，公网场景请配合 HTTPS 和 Nginx 认证。
 - 图片转 MP4 会**删除整个原录制文件夹**（仅在 ffmpeg 成功且校验通过后）；重要录像请先备份。
 - 删除操作不可恢复，网页上会二次确认。
 - 图片按 6 位计数器循环覆盖；长期运行请结合自动转换控制磁盘占用。

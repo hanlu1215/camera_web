@@ -45,7 +45,7 @@ Concurrency model:
 - **One camera thread** (lazily spawned, never exits while the process lives) runs an ffmpeg child process that emits `rawvideo rgb24` frames. It owns motion detection, drawing, JPEG encoding, and publishing the latest `Arc<Frame>` into `AppState.frame`. The JPEG is encoded once and shared by every MJPEG client and recorder (`Frame.jpeg` is `bytes::Bytes`, so clones are cheap).
 - **Two recorder threads** (`interval_loop`, `motion_loop`) poll the shared frame and write it to disk. They hold the relevant recorder mutex across the file write so rotation cannot let a late image land in an already-closed folder.
 - **A conversion worker** is a tokio task consuming an unbounded channel; conversions are strictly serial. `AppState.conversions` tracks queued/running/done/error status by path (relative to recordings, or `@video/<rel>` for exported videos).
-- `config.rs` resolves CLI flags plus an optional `camera_web_config.json` (`recordings_dir`, `video_dir`, `settings`) into `RuntimeConfig`. The config file is the intended single place to change storage paths; CLI flags override it. If the file is missing, an example is written. `video_dir` may live outside `recordings_dir`.
+- `config.rs` resolves CLI flags plus an optional `camera_web_config.json` (`recordings_dir`, `video_dir`, `settings`, `url_token`) into `RuntimeConfig`. The config file is the intended single place to change storage paths and the access token; CLI flags override it. If the file is missing, an example is written. `video_dir` may live outside `recordings_dir`. If `url_token` is missing/empty, a random 32-hex token is generated and written back to the config file; the startup log prints the tokenized URL.
 - **The scheduler** is a tokio task that sleeps until the next local HH:MM. `settings_notify` (a `tokio::sync::Notify`, used with `notify_one`) interrupts the sleep when settings change.
 - **HTTP handlers** use `std::sync::Mutex` only for short critical sections (never across `.await`).
 
@@ -79,6 +79,8 @@ Auto-convert semantics (`scheduler.rs`):
 
 Web/API notes:
 
+- **Every HTTP route** (UI, `/api/*`, `/video_feed`, `/media`, `/media-video`) is wrapped in the `require_token` middleware and requires `?token=<url_token>`; missing/wrong tokens get `401`. The comparison is constant-time. Any new route is automatically protected because the layer is applied to the whole router.
+- The UI reads the token from `location.search` and appends it to every `fetch`, `<img>`, and `<video>` URL via `withToken`. Any new frontend request/media URL must use `withToken` (raw paths will 401).
 - `/video_feed` streams multipart JPEG frames and re-sends only when the frame sequence changes; a dropped client releases the camera through `ClientGuard`.
 - `/media` and `/media-video` are `tower-http` `ServeDir`s over `recordings_dir` and `video_dir`, so MP4 Range requests (seeking) work even when the export dir is on another disk.
 - Motion masks are read/written with `GET/POST /api/masks`, validated by `Settings::normalize` (clamped to 0..1, max 32 masks × 128 points, polygons with <3 points dropped), and persisted inside the settings JSON (`motion_masks`). The camera thread reads a settings snapshot per frame, so saved masks take effect immediately.
@@ -91,6 +93,7 @@ Web/API notes:
 - CI: `.github/workflows/rust-build.yml` builds on Ubuntu 22.04 for `v*.*.*` tags (release) or manual dispatch (artifact). The binary is dynamically linked and needs glibc ≥ 2.35 plus ffmpeg on the target.
 - The running service is `camera-web.service`, executing `/vol1/1000/TEMP/camera_web_bin` with `WorkingDirectory=/vol1/1000/TEMP` and recordings in `/vol1/1000/TEMP/recordings`. `deploy/camera-web.service` and `deploy/install-service.sh` mirror that deployment; the systemd unit and restart require root, while the binary path itself lives in a user-writable directory.
 - The unit passes `--start-motion-recording`, so motion recording resumes as a new folder after every service restart. Recorder state is otherwise in-memory only (not persisted).
+- Web access requires `http://<host>:5000/?token=<url_token>`; the token lives in `/vol1/1000/TEMP/camera_web_config.json` and is printed in the startup log.
 - Recordings and settings are created as the service user (currently `root`), so files under `/vol1/1000/TEMP/recordings` may not be readable by the normal login user.
 
 ## Style

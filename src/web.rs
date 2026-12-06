@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Query, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -55,7 +56,47 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/health", get(health))
         .nest_service("/media", media)
         .nest_service("/media-video", videos)
+        // Every HTTP route (UI, API, MJPEG, media files) requires ?token=...
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_token,
+        ))
         .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct TokenQuery {
+    #[serde(default)]
+    token: Option<String>,
+}
+
+async fn require_token(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let query = request.uri().query().unwrap_or("");
+    let supplied = serde_urlencoded::from_str::<TokenQuery>(query)
+        .ok()
+        .and_then(|query| query.token)
+        .unwrap_or_default();
+    if !token_matches(&state.config.url_token, &supplied) {
+        return (StatusCode::UNAUTHORIZED, "missing or invalid token").into_response();
+    }
+    next.run(request).await
+}
+
+fn token_matches(expected: &str, supplied: &str) -> bool {
+    let expected = expected.as_bytes();
+    let supplied = supplied.as_bytes();
+    if expected.is_empty() || expected.len() != supplied.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in expected.iter().zip(supplied.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 async fn index() -> Html<&'static str> {
